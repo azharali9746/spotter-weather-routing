@@ -1,0 +1,734 @@
+"""Stateless weather-aware truck routing service layer.
+
+Pipeline:
+1. Photon geocoding for origin and destination.
+2. OSRM routing (up to 3 alternative routes with full GeoJSON geometry).
+3. Tiered checkpoint sampling (10 / 25 / 50-mile intervals) with UTC ETAs.
+4. Batched Open-Meteo hourly weather fetching (wind mph, rain mm/25.4, snowfall cm/2.54).
+5. Risk scoring and route ranking via backend/routing/risk.py.
+6. 0-48 hour departure-time heatmap built from the already-fetched hourly forecasts.
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import requests
+from dateutil import parser as date_parser
+
+from routing.risk import (
+    RiskLevel,
+    RouteMetrics,
+    SegmentRisk,
+    calculate_segment_risk,
+    rank_routes,
+)
+
+PHOTON_URL = "https://photon.komoot.io/api/"
+OSRM_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+USER_AGENT = "SpotterWeatherRouting/1.0"
+REQUEST_TIMEOUT_SECONDS = 15
+
+METERS_TO_MILES = 0.000621371192
+EARTH_RADIUS_MILES = 3958.7613
+MM_TO_INCHES = 25.4
+CM_TO_INCHES = 2.54
+
+MAX_ROUTES = 3
+OPEN_METEO_BATCH_SIZE = 50
+HEATMAP_MAX_OFFSET_HOURS = 48
+OPEN_METEO_MAX_FORECAST_DAYS = 16
+
+
+class RoutingServiceError(Exception):
+    """Base exception for routing pipeline errors mapped to HTTP responses."""
+
+    status_code: int = 500
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        if status_code is not None:
+            self.status_code = status_code
+
+
+class ValidationError(RoutingServiceError):
+    status_code = 400
+
+
+class GeocodingError(RoutingServiceError):
+    status_code = 404
+
+
+class RouteNotFoundError(RoutingServiceError):
+    status_code = 404
+
+
+class ExternalServiceError(RoutingServiceError):
+    status_code = 502
+
+
+def _make_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    return session
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_departure_time(value: Optional[str]) -> datetime:
+    """Parse an optional ISO-8601 departure timestamp into a UTC-aware datetime."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    try:
+        parsed = date_parser.isoparse(str(value).strip())
+    except (ValueError, TypeError) as exc:
+        raise ValidationError(
+            "Invalid 'departure_time'. Expected an ISO-8601 timestamp string."
+        ) from exc
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def geocode_place(query: str, session: Optional[requests.Session] = None) -> Dict[str, Any]:
+    """Geocode a place name or address using Photon."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        raise ValidationError("Location query cannot be empty.")
+
+    http = session or _make_session()
+    try:
+        resp = http.get(
+            PHOTON_URL,
+            params={"q": cleaned, "limit": 1},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except requests.Timeout as exc:
+        raise ExternalServiceError(f"Geocoding request timed out for '{cleaned}'.", 504) from exc
+    except (requests.RequestException, ValueError) as exc:
+        raise ExternalServiceError(f"Geocoding service error for '{cleaned}': {exc}") from exc
+
+    features = payload.get("features") or []
+    if not features:
+        raise GeocodingError(f"Could not geocode location: '{cleaned}'.")
+
+    feature = features[0]
+    coords = (feature.get("geometry") or {}).get("coordinates") or []
+    if len(coords) < 2:
+        raise GeocodingError(f"Invalid coordinates returned for location: '{cleaned}'.")
+
+    lon, lat = float(coords[0]), float(coords[1])
+    props = feature.get("properties") or {}
+    name_parts: List[str] = []
+    for key in ("name", "city", "state", "country"):
+        part = props.get(key)
+        if part and part not in name_parts:
+            name_parts.append(str(part))
+    display_name = ", ".join(name_parts) if name_parts else cleaned
+
+    return {
+        "query": cleaned,
+        "name": display_name,
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+    }
+
+
+def fetch_osrm_routes(
+    origin: Dict[str, Any],
+    destination: Dict[str, Any],
+    max_routes: int = MAX_ROUTES,
+    session: Optional[requests.Session] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch up to `max_routes` driving routes from OSRM with GeoJSON geometry."""
+    url = (
+        f"{OSRM_BASE_URL}/"
+        f"{origin['lon']},{origin['lat']};{destination['lon']},{destination['lat']}"
+    )
+    params = {
+        "alternatives": str(max_routes),
+        "overview": "full",
+        "geometries": "geojson",
+        "steps": "false",
+    }
+
+    http = session or _make_session()
+    try:
+        resp = http.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        payload = resp.json()
+    except requests.Timeout as exc:
+        raise ExternalServiceError("OSRM routing request timed out.", 504) from exc
+    except (requests.RequestException, ValueError) as exc:
+        raise ExternalServiceError(f"OSRM routing service error: {exc}") from exc
+
+    code = payload.get("code")
+    if code != "Ok":
+        raise RouteNotFoundError(
+            f"OSRM could not find a route between '{origin['name']}' and "
+            f"'{destination['name']}' (status: {code})."
+        )
+
+    raw_routes = (payload.get("routes") or [])[:max_routes]
+    if not raw_routes:
+        raise RouteNotFoundError(
+            f"No driving routes found between '{origin['name']}' and '{destination['name']}'."
+        )
+
+    routes: List[Dict[str, Any]] = []
+    for idx, route in enumerate(raw_routes, start=1):
+        distance_meters = float(route.get("distance") or 0.0)
+        duration_seconds = float(route.get("duration") or 0.0)
+        legs = route.get("legs") or []
+        summary = (legs[0].get("summary") if legs else "") or f"Route {idx}"
+        coordinates = (route.get("geometry") or {}).get("coordinates") or []
+        if len(coordinates) < 2:
+            coordinates = [
+                [origin["lon"], origin["lat"]],
+                [destination["lon"], destination["lat"]],
+            ]
+
+        routes.append(
+            {
+                "route_id": f"route-{idx}",
+                "summary": summary,
+                "total_distance_miles": distance_meters * METERS_TO_MILES,
+                "total_duration_seconds": duration_seconds,
+                "total_duration_hours": duration_seconds / 3600.0,
+                "coordinates": coordinates,
+            }
+        )
+
+    return routes
+
+
+def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calculate great-circle distance between two lat/lon points in miles."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return EARTH_RADIUS_MILES * c
+
+
+def choose_sampling_interval_miles(total_distance_miles: float) -> int:
+    """Select 10 / 25 / 50-mile checkpoint spacing based on total route length."""
+    if total_distance_miles <= 250.0:
+        return 10
+    if total_distance_miles <= 1000.0:
+        return 25
+    return 50
+
+
+def sample_route_checkpoints(
+    coordinates: Sequence[Sequence[float]],
+    total_distance_miles: float,
+    total_duration_seconds: float,
+    departure_utc: datetime,
+    interval_miles: Optional[int] = None,
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Sample route coordinates at 10/25/50-mile intervals with UTC ETAs.
+
+    Args:
+        coordinates: Sequence of [lon, lat] points from OSRM GeoJSON geometry.
+        total_distance_miles: Official OSRM total distance in miles.
+        total_duration_seconds: Official OSRM total duration in seconds.
+        departure_utc: Timezone-aware UTC departure datetime.
+        interval_miles: Optional override for sampling spacing.
+
+    Returns:
+        Tuple of (sampling_interval_miles, list of checkpoint dicts).
+    """
+    spacing = interval_miles or choose_sampling_interval_miles(total_distance_miles)
+
+    if len(coordinates) < 2 or total_distance_miles <= 0.0:
+        lon, lat = (
+            (float(coordinates[0][0]), float(coordinates[0][1]))
+            if coordinates
+            else (0.0, 0.0)
+        )
+        return spacing, [
+            {
+                "index": 0,
+                "mile_marker": 0.0,
+                "fraction": 0.0,
+                "lat": round(lat, 5),
+                "lon": round(lon, 5),
+                "eta_utc": _format_utc(departure_utc),
+                "eta_dt": departure_utc,
+            }
+        ]
+
+    # Build cumulative haversine distances along the polyline.
+    cum_miles: List[float] = [0.0]
+    for i in range(1, len(coordinates)):
+        prev_lon, prev_lat = float(coordinates[i - 1][0]), float(coordinates[i - 1][1])
+        cur_lon, cur_lat = float(coordinates[i][0]), float(coordinates[i][1])
+        seg = haversine_miles(prev_lat, prev_lon, cur_lat, cur_lon)
+        cum_miles.append(cum_miles[-1] + seg)
+
+    geom_total = cum_miles[-1]
+    if geom_total <= 0.0:
+        lon, lat = float(coordinates[0][0]), float(coordinates[0][1])
+        return spacing, [
+            {
+                "index": 0,
+                "mile_marker": 0.0,
+                "fraction": 0.0,
+                "lat": round(lat, 5),
+                "lon": round(lon, 5),
+                "eta_utc": _format_utc(departure_utc),
+                "eta_dt": departure_utc,
+            }
+        ]
+
+    # Generate target mile markers along official route distance.
+    targets: List[float] = [0.0]
+    current = float(spacing)
+    while current < total_distance_miles:
+        targets.append(current)
+        current += spacing
+    if total_distance_miles - targets[-1] >= 0.5:
+        targets.append(total_distance_miles)
+    else:
+        targets[-1] = total_distance_miles
+
+    checkpoints: List[Dict[str, Any]] = []
+    seg_idx = 0
+    last_seg_idx = len(coordinates) - 2
+
+    for idx, mile in enumerate(targets):
+        fraction = min(1.0, max(0.0, mile / total_distance_miles))
+        target_geom_mile = fraction * geom_total
+
+        while seg_idx < last_seg_idx and cum_miles[seg_idx + 1] < target_geom_mile:
+            seg_idx += 1
+
+        seg_start = cum_miles[seg_idx]
+        seg_end = cum_miles[seg_idx + 1]
+        seg_len = seg_end - seg_start
+        t = (target_geom_mile - seg_start) / seg_len if seg_len > 0.0 else 0.0
+        t = min(1.0, max(0.0, t))
+
+        lon1, lat1 = float(coordinates[seg_idx][0]), float(coordinates[seg_idx][1])
+        lon2, lat2 = float(coordinates[seg_idx + 1][0]), float(coordinates[seg_idx + 1][1])
+        lat = lat1 + (lat2 - lat1) * t
+        lon = lon1 + (lon2 - lon1) * t
+
+        eta_dt = departure_utc + timedelta(seconds=total_duration_seconds * fraction)
+        checkpoints.append(
+            {
+                "index": idx,
+                "mile_marker": round(mile, 2),
+                "fraction": fraction,
+                "lat": round(lat, 5),
+                "lon": round(lon, 5),
+                "eta_utc": _format_utc(eta_dt),
+                "eta_dt": eta_dt,
+            }
+        )
+
+    return spacing, checkpoints
+
+
+def _safe_float(value: Any) -> float:
+    if value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fetch_weather_batch(
+    coords: Sequence[Tuple[float, float]],
+    start_utc: datetime,
+    end_utc: datetime,
+    session: Optional[requests.Session] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch batched hourly weather from Open-Meteo for a list of (lat, lon) pairs.
+
+    Requests `wind_speed_unit=mph` with default metric precipitation so:
+    - wind_speed_10m is in mph
+    - rain is in mm/hr (converted via / 25.4 to in/hr)
+    - snowfall is in cm/hr (converted via / 2.54 to in/hr)
+    """
+    if not coords:
+        return []
+
+    now_utc = datetime.now(timezone.utc)
+    max_allowed_date = now_utc.date() + timedelta(days=OPEN_METEO_MAX_FORECAST_DAYS - 1)
+    start_date = min(start_utc.date(), max_allowed_date)
+    end_date = min(max(end_utc.date(), start_date), max_allowed_date)
+
+    http = session or _make_session()
+    results: List[Dict[str, Any]] = []
+
+    for offset in range(0, len(coords), OPEN_METEO_BATCH_SIZE):
+        chunk = coords[offset : offset + OPEN_METEO_BATCH_SIZE]
+        lat_param = ",".join(f"{lat:.5f}" for lat, _ in chunk)
+        lon_param = ",".join(f"{lon:.5f}" for _, lon in chunk)
+
+        params = {
+            "latitude": lat_param,
+            "longitude": lon_param,
+            "hourly": "wind_speed_10m,rain,snowfall",
+            "wind_speed_unit": "mph",
+            "timezone": "UTC",
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+        }
+
+        try:
+            resp = http.get(OPEN_METEO_URL, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            resp.raise_for_status()
+            payload = resp.json()
+        except requests.Timeout as exc:
+            raise ExternalServiceError("Open-Meteo weather request timed out.", 504) from exc
+        except (requests.RequestException, ValueError) as exc:
+            raise ExternalServiceError(f"Open-Meteo weather service error: {exc}") from exc
+
+        items = payload if isinstance(payload, list) else [payload]
+        if len(items) != len(chunk):
+            raise ExternalServiceError(
+                f"Open-Meteo returned {len(items)} locations for batch of {len(chunk)}."
+            )
+
+        for item in items:
+            hourly = item.get("hourly") or {}
+            raw_times = hourly.get("time") or []
+            parsed_times: List[datetime] = []
+            for ts in raw_times:
+                dt = datetime.fromisoformat(ts)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                parsed_times.append(dt.astimezone(timezone.utc))
+
+            winds = [_safe_float(v) for v in (hourly.get("wind_speed_10m") or [])]
+            rains_in_hr = [_safe_float(v) / MM_TO_INCHES for v in (hourly.get("rain") or [])]
+            snows_in_hr = [_safe_float(v) / CM_TO_INCHES for v in (hourly.get("snowfall") or [])]
+
+            results.append(
+                {
+                    "times": parsed_times,
+                    "wind_speed_mph": winds,
+                    "rain_rate_in_hr": rains_in_hr,
+                    "snow_rate_in_hr": snows_in_hr,
+                }
+            )
+
+    return results
+
+
+def lookup_weather_at_eta(series: Dict[str, Any], eta_utc: datetime) -> Tuple[float, float, float]:
+    """Find the nearest hourly weather values for `eta_utc` from a checkpoint series."""
+    times: List[datetime] = series.get("times") or []
+    if not times:
+        return 0.0, 0.0, 0.0
+
+    # Open-Meteo hourly timestamps are evenly spaced at 1-hour increments in UTC.
+    first_time = times[0]
+    diff_hours = (eta_utc - first_time).total_seconds() / 3600.0
+    idx = int(round(diff_hours))
+    idx = max(0, min(len(times) - 1, idx))
+
+    winds = series.get("wind_speed_mph") or []
+    rains = series.get("rain_rate_in_hr") or []
+    snows = series.get("snow_rate_in_hr") or []
+
+    wind = winds[idx] if idx < len(winds) else 0.0
+    rain = rains[idx] if idx < len(rains) else 0.0
+    snow = snows[idx] if idx < len(snows) else 0.0
+    return wind, rain, snow
+
+
+def _score_route_at_departure(
+    route: Dict[str, Any],
+    checkpoints: List[Dict[str, Any]],
+    weather_series: List[Dict[str, Any]],
+    load_weight_lb: float,
+    departure_utc: datetime,
+) -> Tuple[RouteMetrics, List[Dict[str, Any]], Dict[str, float], RiskLevel]:
+    """Score a route's checkpoints and segments for a given UTC departure time."""
+    total_distance = route["total_distance_miles"]
+    total_duration_seconds = route["total_duration_seconds"]
+
+    evaluated_checkpoints: List[Dict[str, Any]] = []
+    for cp, series in zip(checkpoints, weather_series):
+        eta_dt = departure_utc + timedelta(seconds=total_duration_seconds * cp["fraction"])
+        wind_mph, rain_in_hr, snow_in_hr = lookup_weather_at_eta(series, eta_dt)
+        risk = calculate_segment_risk(
+            wind_speed_mph=wind_mph,
+            load_weight_lb=load_weight_lb,
+            rain_rate_in_hr=rain_in_hr,
+            snow_rate_in_hr=snow_in_hr,
+        )
+        evaluated_checkpoints.append(
+            {
+                "mile_marker": cp["mile_marker"],
+                "lat": cp["lat"],
+                "lon": cp["lon"],
+                "eta_utc": _format_utc(eta_dt),
+                "wind_speed_mph": round(wind_mph, 2),
+                "rain_rate_in_hr": round(rain_in_hr, 4),
+                "snow_rate_in_hr": round(snow_in_hr, 4),
+                "risk_level": int(risk),
+                "risk_label": risk.name,
+            }
+        )
+
+    segments: List[SegmentRisk] = []
+    breakdown = {
+        "low_miles": 0.0,
+        "moderate_miles": 0.0,
+        "high_miles": 0.0,
+        "severe_miles": 0.0,
+        "no_travel_miles": 0.0,
+    }
+
+    if len(evaluated_checkpoints) == 1:
+        cp0 = evaluated_checkpoints[0]
+        r0 = RiskLevel(cp0["risk_level"])
+        segments.append(
+            SegmentRisk(
+                distance_miles=total_distance,
+                wind_speed_mph=cp0["wind_speed_mph"],
+                rain_rate_in_hr=cp0["rain_rate_in_hr"],
+                snow_rate_in_hr=cp0["snow_rate_in_hr"],
+                risk_level=r0,
+            )
+        )
+        breakdown[f"{r0.name.lower()}_miles"] += total_distance
+    else:
+        for i in range(len(evaluated_checkpoints) - 1):
+            curr = evaluated_checkpoints[i]
+            nxt = evaluated_checkpoints[i + 1]
+            seg_dist = max(0.0, nxt["mile_marker"] - curr["mile_marker"])
+            curr_risk = RiskLevel(curr["risk_level"])
+            segments.append(
+                SegmentRisk(
+                    distance_miles=seg_dist,
+                    wind_speed_mph=curr["wind_speed_mph"],
+                    rain_rate_in_hr=curr["rain_rate_in_hr"],
+                    snow_rate_in_hr=curr["snow_rate_in_hr"],
+                    risk_level=curr_risk,
+                )
+            )
+            breakdown[f"{curr_risk.name.lower()}_miles"] += seg_dist
+
+    max_risk = (
+        max((RiskLevel(cp["risk_level"]) for cp in evaluated_checkpoints), default=RiskLevel.LOW)
+    )
+
+    metrics = RouteMetrics(
+        route_id=route["route_id"],
+        total_duration_hours=route["total_duration_hours"],
+        total_distance_miles=total_distance,
+        segments=segments,
+    )
+    return metrics, evaluated_checkpoints, breakdown, max_risk
+
+
+def build_departure_heatmap(
+    route_bundles: List[Dict[str, Any]],
+    load_weight_lb: float,
+    base_departure_utc: datetime,
+    hours_ahead: int = HEATMAP_MAX_OFFSET_HOURS,
+) -> List[Dict[str, Any]]:
+    """Build a 0..hours_ahead departure risk heatmap using fetched hourly weather."""
+    heatmap: List[Dict[str, Any]] = []
+
+    for offset_hour in range(0, hours_ahead + 1):
+        candidate_departure = base_departure_utc + timedelta(hours=offset_hour)
+        candidates: List[Tuple[RouteMetrics, Dict[str, float], RiskLevel]] = []
+
+        for bundle in route_bundles:
+            metrics, _, breakdown, max_risk = _score_route_at_departure(
+                route=bundle["route"],
+                checkpoints=bundle["checkpoints"],
+                weather_series=bundle["weather_series"],
+                load_weight_lb=load_weight_lb,
+                departure_utc=candidate_departure,
+            )
+            candidates.append((metrics, breakdown, max_risk))
+
+        ranked = rank_routes([c[0] for c in candidates])
+        best_metrics = ranked[0]
+        by_id = {c[0].route_id: (c[1], c[2]) for c in candidates}
+        best_breakdown, best_max_risk = by_id[best_metrics.route_id]
+
+        heatmap.append(
+            {
+                "offset_hour": offset_hour,
+                "departure_time_utc": _format_utc(candidate_departure),
+                "best_route_id": best_metrics.route_id,
+                "max_risk_level": int(best_max_risk),
+                "max_risk_label": best_max_risk.name,
+                "weighted_avg_risk": round(best_metrics.weighted_avg_risk, 4),
+                "no_travel_miles": round(best_breakdown["no_travel_miles"], 2),
+                "severe_miles": round(best_breakdown["severe_miles"], 2),
+                "high_miles": round(best_breakdown["high_miles"], 2),
+                "moderate_miles": round(best_breakdown["moderate_miles"], 2),
+                "low_miles": round(best_breakdown["low_miles"], 2),
+                "disqualified": best_metrics.no_travel_miles > 0,
+            }
+        )
+
+    return heatmap
+
+
+def analyze_routes(
+    origin_query: str,
+    destination_query: str,
+    load_weight_lb: float = 0.0,
+    departure_time_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Run the full stateless weather-aware routing analysis pipeline."""
+    if load_weight_lb < 0:
+        raise ValidationError("'load_weight_lb' must be greater than or equal to 0.")
+
+    base_departure = (
+        departure_time_utc.astimezone(timezone.utc)
+        if departure_time_utc is not None
+        else datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    )
+
+    with _make_session() as session:
+        origin = geocode_place(origin_query, session=session)
+        destination = geocode_place(destination_query, session=session)
+        osrm_routes = fetch_osrm_routes(
+            origin=origin,
+            destination=destination,
+            max_routes=MAX_ROUTES,
+            session=session,
+        )
+
+        # Sample checkpoints across all routes and flatten coordinates for batched fetching.
+        route_entries: List[Dict[str, Any]] = []
+        flat_coords: List[Tuple[float, float]] = []
+        max_duration_seconds = 0.0
+
+        for route in osrm_routes:
+            spacing, checkpoints = sample_route_checkpoints(
+                coordinates=route["coordinates"],
+                total_distance_miles=route["total_distance_miles"],
+                total_duration_seconds=route["total_duration_seconds"],
+                departure_utc=base_departure,
+            )
+            start_idx = len(flat_coords)
+            flat_coords.extend((cp["lat"], cp["lon"]) for cp in checkpoints)
+            end_idx = len(flat_coords)
+            max_duration_seconds = max(max_duration_seconds, route["total_duration_seconds"])
+            route_entries.append(
+                {
+                    "route": route,
+                    "sampling_interval_miles": spacing,
+                    "checkpoints": checkpoints,
+                    "weather_slice": (start_idx, end_idx),
+                }
+            )
+
+        # Fetch enough hourly forecast coverage for departure ETAs AND the 0-48h heatmap.
+        weather_end_utc = base_departure + timedelta(
+            hours=HEATMAP_MAX_OFFSET_HOURS,
+            seconds=max_duration_seconds,
+        )
+        all_weather_series = fetch_weather_batch(
+            coords=flat_coords,
+            start_utc=base_departure,
+            end_utc=weather_end_utc,
+            session=session,
+        )
+
+    # Slice weather series back per route and score at requested departure time.
+    route_bundles: List[Dict[str, Any]] = []
+    scored_by_id: Dict[str, Dict[str, Any]] = {}
+    metrics_list: List[RouteMetrics] = []
+
+    for entry in route_entries:
+        start_idx, end_idx = entry["weather_slice"]
+        weather_series = all_weather_series[start_idx:end_idx]
+        route = entry["route"]
+        checkpoints = entry["checkpoints"]
+
+        metrics, evaluated_checkpoints, breakdown, max_risk = _score_route_at_departure(
+            route=route,
+            checkpoints=checkpoints,
+            weather_series=weather_series,
+            load_weight_lb=load_weight_lb,
+            departure_utc=base_departure,
+        )
+
+        metrics_list.append(metrics)
+        scored_by_id[metrics.route_id] = {
+            "route_id": route["route_id"],
+            "summary": route["summary"],
+            "total_distance_miles": round(route["total_distance_miles"], 2),
+            "total_duration_hours": round(route["total_duration_hours"], 2),
+            "sampling_interval_miles": entry["sampling_interval_miles"],
+            "no_travel_miles": round(breakdown["no_travel_miles"], 2),
+            "severe_miles": round(breakdown["severe_miles"], 2),
+            "high_miles": round(breakdown["high_miles"], 2),
+            "moderate_miles": round(breakdown["moderate_miles"], 2),
+            "low_miles": round(breakdown["low_miles"], 2),
+            "weighted_avg_risk": round(metrics.weighted_avg_risk, 4),
+            "max_risk_level": int(max_risk),
+            "max_risk_label": max_risk.name,
+            "disqualified": metrics.no_travel_miles > 0,
+            "geometry": {
+                "type": "LineString",
+                "coordinates": route["coordinates"],
+            },
+            "checkpoints": evaluated_checkpoints,
+        }
+        route_bundles.append(
+            {
+                "route": route,
+                "checkpoints": checkpoints,
+                "weather_series": weather_series,
+            }
+        )
+
+    ranked_metrics = rank_routes(metrics_list)
+    ranked_routes: List[Dict[str, Any]] = []
+    for rank_idx, m in enumerate(ranked_metrics, start=1):
+        route_payload = scored_by_id[m.route_id]
+        route_payload["rank"] = rank_idx
+        route_payload["is_recommended"] = rank_idx == 1 and not route_payload["disqualified"]
+        ranked_routes.append(route_payload)
+
+    heatmap = build_departure_heatmap(
+        route_bundles=route_bundles,
+        load_weight_lb=load_weight_lb,
+        base_departure_utc=base_departure,
+        hours_ahead=HEATMAP_MAX_OFFSET_HOURS,
+    )
+
+    return {
+        "origin": origin,
+        "destination": destination,
+        "load_weight_lb": round(load_weight_lb, 2),
+        "departure_time_utc": _format_utc(base_departure),
+        "recommended_route_id": (
+            ranked_routes[0]["route_id"]
+            if ranked_routes and ranked_routes[0]["is_recommended"]
+            else None
+        ),
+        "routes": ranked_routes,
+        "heatmap": heatmap,
+    }

@@ -17,6 +17,9 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path
 
+from routing_api.views import analyze_routes_view
+
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/analyze-routes/', analyze_routes_view, name='analyze-routes'),
 ]
