@@ -1,7 +1,7 @@
 """Stateless weather-aware truck routing service layer.
 
 Pipeline:
-1. Photon geocoding for origin and destination.
+1. Photon geocoding (with OpenStreetMap Nominatim fallback) for origin and destination.
 2. OSRM routing (up to 3 alternative routes with full GeoJSON geometry).
 3. Tiered checkpoint sampling (10 / 25 / 50-mile intervals) with UTC ETAs.
 4. Batched Open-Meteo hourly weather fetching (wind mph, rain mm/25.4, snowfall cm/2.54).
@@ -11,6 +11,7 @@ Pipeline:
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -27,11 +28,15 @@ from routing.risk import (
 )
 
 PHOTON_URL = "https://photon.komoot.io/api/"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
-USER_AGENT = "SpotterWeatherRouting/1.0"
+USER_AGENT = "SpotterWeatherRouting/1.0 (https://spotter-weather-routing.onrender.com)"
+PHOTON_TIMEOUT_SECONDS = 5
 REQUEST_TIMEOUT_SECONDS = 15
+
+logger = logging.getLogger(__name__)
 
 METERS_TO_MILES = 0.000621371192
 EARTH_RADIUS_MILES = 3958.7613
@@ -97,34 +102,23 @@ def parse_departure_time(value: Optional[str]) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def geocode_place(query: str, session: Optional[requests.Session] = None) -> Dict[str, Any]:
-    """Geocode a place name or address using Photon."""
-    cleaned = (query or "").strip()
-    if not cleaned:
-        raise ValidationError("Location query cannot be empty.")
-
-    http = session or _make_session()
-    try:
-        resp = http.get(
-            PHOTON_URL,
-            params={"q": cleaned, "limit": 1},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-    except requests.Timeout as exc:
-        raise ExternalServiceError(f"Geocoding request timed out for '{cleaned}'.", 504) from exc
-    except (requests.RequestException, ValueError) as exc:
-        raise ExternalServiceError(f"Geocoding service error for '{cleaned}': {exc}") from exc
+def _geocode_with_photon(query: str, http: requests.Session) -> Dict[str, Any]:
+    resp = http.get(
+        PHOTON_URL,
+        params={"q": query, "limit": 1},
+        timeout=PHOTON_TIMEOUT_SECONDS,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
 
     features = payload.get("features") or []
     if not features:
-        raise GeocodingError(f"Could not geocode location: '{cleaned}'.")
+        raise GeocodingError(f"Could not geocode location: '{query}'.")
 
     feature = features[0]
     coords = (feature.get("geometry") or {}).get("coordinates") or []
     if len(coords) < 2:
-        raise GeocodingError(f"Invalid coordinates returned for location: '{cleaned}'.")
+        raise GeocodingError(f"Invalid coordinates returned for location: '{query}'.")
 
     lon, lat = float(coords[0]), float(coords[1])
     props = feature.get("properties") or {}
@@ -133,14 +127,66 @@ def geocode_place(query: str, session: Optional[requests.Session] = None) -> Dic
         part = props.get(key)
         if part and part not in name_parts:
             name_parts.append(str(part))
-    display_name = ", ".join(name_parts) if name_parts else cleaned
+    display_name = ", ".join(name_parts) if name_parts else query
 
     return {
-        "query": cleaned,
+        "query": query,
         "name": display_name,
         "lat": round(lat, 6),
         "lon": round(lon, 6),
     }
+
+
+def _geocode_with_nominatim(query: str, http: requests.Session) -> Dict[str, Any]:
+    try:
+        resp = http.get(
+            NOMINATIM_URL,
+            params={"q": query, "format": "json", "limit": 1},
+            headers={"User-Agent": USER_AGENT},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except requests.Timeout as exc:
+        raise ExternalServiceError(f"Geocoding request timed out for '{query}'.", 504) from exc
+    except (requests.RequestException, ValueError) as exc:
+        raise ExternalServiceError(f"Geocoding service error for '{query}': {exc}") from exc
+
+    if not isinstance(payload, list) or not payload:
+        raise GeocodingError(f"Could not geocode location: '{query}'.")
+
+    item = payload[0]
+    try:
+        lat = float(item["lat"])
+        lon = float(item["lon"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise GeocodingError(f"Invalid coordinates returned for location: '{query}'.") from exc
+
+    display_name = str(item.get("display_name") or query)
+    return {
+        "query": query,
+        "name": display_name,
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+    }
+
+
+def geocode_place(query: str, session: Optional[requests.Session] = None) -> Dict[str, Any]:
+    """Geocode a place name or address using Photon, falling back to OSM Nominatim."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        raise ValidationError("Location query cannot be empty.")
+
+    http = session or _make_session()
+    try:
+        return _geocode_with_photon(cleaned, http)
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning(
+            "Photon geocoding failed for '%s' (%s); falling back to Nominatim.",
+            cleaned,
+            exc,
+        )
+        return _geocode_with_nominatim(cleaned, http)
 
 
 def fetch_osrm_routes(

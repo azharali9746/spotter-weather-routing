@@ -1,12 +1,20 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
+import requests
 from django.test import TestCase
 from rest_framework.test import APIClient
 
 from .services import (
+    NOMINATIM_URL,
+    PHOTON_TIMEOUT_SECONDS,
+    PHOTON_URL,
+    USER_AGENT,
+    ExternalServiceError,
+    GeocodingError,
     choose_sampling_interval_miles,
     fetch_weather_batch,
+    geocode_place,
     sample_route_checkpoints,
 )
 
@@ -43,6 +51,81 @@ class SamplingTests(TestCase):
         self.assertEqual(cps[-1]["eta_utc"], "2026-12-19T14:00:00Z")
         # 0, 10, 20, ..., 200 => 21 checkpoints
         self.assertEqual(len(cps), 21)
+
+
+class GeocodingTests(TestCase):
+    def test_photon_success_skips_nominatim(self):
+        mock_session = MagicMock()
+        mock_session.get.return_value = _mock_response(
+            {
+                "features": [
+                    {
+                        "geometry": {"coordinates": [-87.6298, 41.8781]},
+                        "properties": {"name": "Chicago", "state": "Illinois", "country": "US"},
+                    }
+                ]
+            }
+        )
+
+        result = geocode_place("Chicago, IL", session=mock_session)
+        self.assertEqual(result["lat"], 41.8781)
+        self.assertEqual(result["lon"], -87.6298)
+        self.assertEqual(mock_session.get.call_count, 1)
+        call = mock_session.get.call_args
+        self.assertEqual(call.args[0], PHOTON_URL)
+        self.assertEqual(call.kwargs["timeout"], PHOTON_TIMEOUT_SECONDS)
+
+    def test_falls_back_to_nominatim_on_photon_connection_error(self):
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            requests.ConnectionError("Connection refused"),
+            _mock_response(
+                [
+                    {
+                        "lat": "41.8755616",
+                        "lon": "-87.6244212",
+                        "display_name": "Chicago, Cook County, Illinois, United States",
+                    }
+                ]
+            ),
+        ]
+
+        result = geocode_place("Chicago, IL", session=mock_session)
+        self.assertEqual(result["query"], "Chicago, IL")
+        self.assertEqual(result["name"], "Chicago, Cook County, Illinois, United States")
+        self.assertEqual(result["lat"], 41.875562)
+        self.assertEqual(result["lon"], -87.624421)
+        self.assertEqual(mock_session.get.call_count, 2)
+
+        nominatim_call = mock_session.get.call_args_list[1]
+        self.assertEqual(nominatim_call.args[0], NOMINATIM_URL)
+        self.assertEqual(
+            nominatim_call.kwargs["params"],
+            {"q": "Chicago, IL", "format": "json", "limit": 1},
+        )
+        self.assertEqual(nominatim_call.kwargs["headers"]["User-Agent"], USER_AGENT)
+
+    def test_falls_back_to_nominatim_on_photon_timeout(self):
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            requests.Timeout("timed out"),
+            _mock_response([]),
+        ]
+
+        with self.assertRaises(GeocodingError):
+            geocode_place("Nowhereville, ZZ", session=mock_session)
+        self.assertEqual(mock_session.get.call_count, 2)
+
+    def test_both_geocoders_failing_raises_external_service_error(self):
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            requests.ConnectionError("Connection refused"),
+            requests.Timeout("Nominatim timed out"),
+        ]
+
+        with self.assertRaises(ExternalServiceError) as ctx:
+            geocode_place("Chicago, IL", session=mock_session)
+        self.assertEqual(ctx.exception.status_code, 504)
 
 
 class WeatherBatchTests(TestCase):

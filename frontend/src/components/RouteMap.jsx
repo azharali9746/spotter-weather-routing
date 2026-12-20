@@ -9,12 +9,6 @@ import {
   computeRoutesBounds,
 } from '../utils/geometry.js';
 
-const CARTO_TILES = [
-  'https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-  'https://b.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-  'https://c.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-];
-
 const OSM_TILES = ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'];
 
 const BASEMAP_STYLE = {
@@ -22,10 +16,10 @@ const BASEMAP_STYLE = {
   sources: {
     basemap: {
       type: 'raster',
-      tiles: CARTO_TILES,
+      tiles: OSM_TILES,
       tileSize: 256,
       attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions" target="_blank" rel="noreferrer">CARTO</a>',
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors',
     },
   },
   layers: [
@@ -131,8 +125,6 @@ export default function RouteMap({
   const hoverPopupRef = useRef(null);
   const clickPopupRef = useRef(null);
   const lastFittedAnalysisRef = useRef(null);
-  const usedOsmFallbackRef = useRef(false);
-  const basemapErrorsRef = useRef(0);
 
   useEffect(() => {
     onSelectRouteRef.current = onSelectRoute;
@@ -194,20 +186,6 @@ export default function RouteMap({
       closeOnClick: true,
       offset: 12,
       maxWidth: '280px',
-    });
-
-    // Fall back from Carto Positron to OpenStreetMap raster tiles if Carto fails to load.
-    map.on('error', (event) => {
-      if (event?.sourceId === 'basemap' && !usedOsmFallbackRef.current) {
-        basemapErrorsRef.current += 1;
-        if (basemapErrorsRef.current >= 2) {
-          usedOsmFallbackRef.current = true;
-          const src = map.getSource('basemap');
-          if (src && typeof src.setTiles === 'function') {
-            src.setTiles(OSM_TILES);
-          }
-        }
-      }
     });
 
     map.on('load', () => {
