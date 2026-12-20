@@ -632,3 +632,201 @@ class AnalyzeRoutesAPITests(TestCase):
         self.assertEqual(data["heatmap"][0]["offset_hour"], 0)
         self.assertEqual(data["heatmap"][48]["offset_hour"], 48)
         self.assertEqual(data["heatmap"][0]["best_route_id"], "route-2")
+
+    @patch("routing_api.services._make_session")
+    def test_route_checkpoints_and_prefetched_weather_skips_server_weather(self, mock_make_session):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        hours = [(dep + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(60)]
+        weather_calls = 0
+
+        def fake_get(url, params=None, headers=None, timeout=15):
+            nonlocal weather_calls
+            if "photon.komoot.io" in url:
+                q = params["q"]
+                if "Chicago" in q:
+                    return _mock_response(
+                        {
+                            "features": [
+                                {
+                                    "geometry": {"coordinates": [-87.6298, 41.8781]},
+                                    "properties": {"name": "Chicago", "state": "Illinois", "country": "US"},
+                                }
+                            ]
+                        }
+                    )
+                return _mock_response(
+                    {
+                        "features": [
+                            {
+                                "geometry": {"coordinates": [-89.6501, 39.7817]},
+                                "properties": {"name": "Springfield", "state": "Illinois", "country": "US"},
+                            }
+                        ]
+                    }
+                )
+            if "project-osrm.org" in url:
+                return _mock_response(
+                    {
+                        "code": "Ok",
+                        "routes": [
+                            {
+                                "distance": 32186.88,  # 20 mi -> 3 checkpoints (0, 10, 20)
+                                "duration": 1800.0,
+                                "legs": [{"summary": "I-55"}],
+                                "geometry": {
+                                    "coordinates": [[-87.6298, 41.8781], [-89.6501, 39.7817]]
+                                },
+                            }
+                        ],
+                    }
+                )
+            if "open-meteo.com" in url or "api.weather.gov" in url:
+                weather_calls += 1
+                raise AssertionError(f"Server weather fetch should not be called: {url}")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_get
+        mock_make_session.return_value.__enter__.return_value = mock_session
+
+        # Step 1: fetch checkpoints
+        cp_resp = self.client.post(
+            "/api/route-checkpoints/",
+            {
+                "origin": "Chicago, IL",
+                "destination": "Springfield, IL",
+                "departure_time": "2026-12-19T12:00:00Z",
+            },
+            format="json",
+        )
+        self.assertEqual(cp_resp.status_code, 200)
+        cp_data = cp_resp.json()
+        self.assertEqual(len(cp_data["coords"]), 3)
+        self.assertIn("start_date", cp_data)
+        self.assertIn("end_date", cp_data)
+
+        # Step 2: supply complete raw Open-Meteo weather_by_coord
+        weather_by_coord = {
+            c["key"]: {
+                "hourly": {
+                    "time": hours,
+                    "wind_speed_10m": [15.0] * len(hours),
+                    "rain": [0.0] * len(hours),
+                    "snowfall": [0.0] * len(hours),
+                }
+            }
+            for c in cp_data["coords"]
+        }
+
+        resp = self.client.post(
+            "/api/analyze-routes/",
+            {
+                "origin": "Chicago, IL",
+                "destination": "Springfield, IL",
+                "load_weight_lb": 40000,
+                "departure_time": cp_data["departure_time_utc"],
+                "weather_by_coord": weather_by_coord,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(weather_calls, 0)
+        data = resp.json()
+        self.assertEqual(data["routes"][0]["max_risk_label"], "LOW")
+        self.assertEqual(data["routes"][0]["checkpoints"][0]["wind_speed_mph"], 15.0)
+
+    @patch("routing_api.services._make_session")
+    def test_partial_weather_by_coord_fetches_only_missing_on_server(self, mock_make_session):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        hours = [(dep + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(60)]
+        fetched_counts = []
+
+        def fake_get(url, params=None, headers=None, timeout=15):
+            if "photon.komoot.io" in url:
+                q = params["q"]
+                if "Chicago" in q:
+                    return _mock_response(
+                        {
+                            "features": [
+                                {
+                                    "geometry": {"coordinates": [-87.6298, 41.8781]},
+                                    "properties": {"name": "Chicago", "state": "Illinois", "country": "US"},
+                                }
+                            ]
+                        }
+                    )
+                return _mock_response(
+                    {
+                        "features": [
+                            {
+                                "geometry": {"coordinates": [-89.6501, 39.7817]},
+                                "properties": {"name": "Springfield", "state": "Illinois", "country": "US"},
+                            }
+                        ]
+                    }
+                )
+            if "project-osrm.org" in url:
+                return _mock_response(
+                    {
+                        "code": "Ok",
+                        "routes": [
+                            {
+                                "distance": 32186.88,  # 20 mi -> 3 checkpoints (0, 10, 20)
+                                "duration": 1800.0,
+                                "legs": [{"summary": "I-55"}],
+                                "geometry": {
+                                    "coordinates": [[-87.6298, 41.8781], [-89.6501, 39.7817]]
+                                },
+                            }
+                        ],
+                    }
+                )
+            if "open-meteo.com" in url:
+                count = len(params["latitude"].split(","))
+                fetched_counts.append(count)
+                items = [
+                    {
+                        "hourly": {
+                            "time": hours,
+                            "wind_speed_10m": [20.0] * len(hours),
+                            "rain": [0.0] * len(hours),
+                            "snowfall": [0.0] * len(hours),
+                        }
+                    }
+                    for _ in range(count)
+                ]
+                return _mock_response(items if count > 1 else items[0])
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_get
+        mock_make_session.return_value.__enter__.return_value = mock_session
+
+        # Provide only the first checkpoint (origin 41.88,-87.63).
+        resp = self.client.post(
+            "/api/analyze-routes/",
+            {
+                "origin": "Chicago, IL",
+                "destination": "Springfield, IL",
+                "load_weight_lb": 40000,
+                "departure_time": "2026-12-19T12:00:00Z",
+                "weather_by_coord": {
+                    "41.88,-87.63": {
+                        "hourly": {
+                            "time": hours,
+                            "wind_speed_10m": [12.0] * len(hours),
+                            "rain": [0.0] * len(hours),
+                            "snowfall": [0.0] * len(hours),
+                        }
+                    }
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        # Only the 2 missing checkpoints were fetched server-side.
+        self.assertEqual(fetched_counts, [2])
+        cps = resp.json()["routes"][0]["checkpoints"]
+        self.assertEqual(cps[0]["wind_speed_mph"], 12.0)
+        self.assertEqual(cps[1]["wind_speed_mph"], 20.0)
+        self.assertEqual(cps[2]["wind_speed_mph"], 20.0)

@@ -1154,11 +1154,130 @@ def build_departure_heatmap(
     return heatmap
 
 
+def _coord_weather_key(lat: float, lon: float) -> str:
+    """Stable 2-decimal-place coordinate key shared with the frontend."""
+    r_lat = round(float(lat), 2)
+    r_lon = round(float(lon), 2)
+    if r_lat == 0.0:
+        r_lat = 0.0
+    if r_lon == 0.0:
+        r_lon = 0.0
+    return f"{r_lat:.2f},{r_lon:.2f}"
+
+
+def _parse_prefetched_weather_item(item: Any) -> Optional[Dict[str, Any]]:
+    """Parse a pre-fetched hourly weather item from raw Open-Meteo or parsed format."""
+    if not isinstance(item, dict):
+        return None
+
+    if "hourly" in item and isinstance(item["hourly"], dict):
+        series = _parse_open_meteo_item(item)
+        return series if series["times"] else None
+
+    raw_times = item.get("times")
+    if isinstance(raw_times, list) and raw_times:
+        parsed_times: List[datetime] = []
+        for ts in raw_times:
+            try:
+                dt = date_parser.isoparse(str(ts))
+            except (ValueError, TypeError):
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            parsed_times.append(dt.astimezone(timezone.utc))
+
+        winds = [_safe_float(v) for v in (item.get("wind_speed_mph") or [])]
+        rains = [_safe_float(v) for v in (item.get("rain_rate_in_hr") or [])]
+        snows = [_safe_float(v) for v in (item.get("snow_rate_in_hr") or [])]
+        return {
+            "times": parsed_times,
+            "wind_speed_mph": winds,
+            "rain_rate_in_hr": rains,
+            "snow_rate_in_hr": snows,
+        }
+
+    return None
+
+
+def _compute_weather_date_window(
+    start_utc: datetime,
+    end_utc: datetime,
+) -> Tuple[str, str]:
+    now_utc = datetime.now(timezone.utc)
+    max_allowed_date = now_utc.date() + timedelta(days=OPEN_METEO_MAX_FORECAST_DAYS - 1)
+    start_date = min(start_utc.date(), max_allowed_date)
+    end_date = min(max(end_utc.date(), start_date), max_allowed_date)
+    return start_date.isoformat(), end_date.isoformat()
+
+
+def get_route_checkpoints(
+    origin_query: str,
+    destination_query: str,
+    departure_time_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Geocode endpoints, fetch OSRM routes, and return unique checkpoint coords for browser weather fetch."""
+    base_departure = (
+        departure_time_utc.astimezone(timezone.utc)
+        if departure_time_utc is not None
+        else datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    )
+
+    with _make_session() as session:
+        origin = geocode_place(origin_query, session=session)
+        destination = geocode_place(destination_query, session=session)
+        osrm_routes = fetch_osrm_routes(
+            origin=origin,
+            destination=destination,
+            max_routes=MAX_ROUTES,
+            session=session,
+        )
+
+    seen_keys = set()
+    unique_coords: List[Dict[str, Any]] = []
+    max_duration_seconds = 0.0
+
+    for route in osrm_routes:
+        _, checkpoints = sample_route_checkpoints(
+            coordinates=route["coordinates"],
+            total_distance_miles=route["total_distance_miles"],
+            total_duration_seconds=route["total_duration_seconds"],
+            departure_utc=base_departure,
+        )
+        max_duration_seconds = max(max_duration_seconds, route["total_duration_seconds"])
+        for cp in checkpoints:
+            key = _coord_weather_key(cp["lat"], cp["lon"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_coords.append(
+                    {
+                        "key": key,
+                        "lat": cp["lat"],
+                        "lon": cp["lon"],
+                    }
+                )
+
+    weather_end_utc = base_departure + timedelta(
+        hours=HEATMAP_MAX_OFFSET_HOURS,
+        seconds=max_duration_seconds,
+    )
+    start_date_iso, end_date_iso = _compute_weather_date_window(base_departure, weather_end_utc)
+
+    return {
+        "origin": origin,
+        "destination": destination,
+        "departure_time_utc": _format_utc(base_departure),
+        "start_date": start_date_iso,
+        "end_date": end_date_iso,
+        "coords": unique_coords,
+    }
+
+
 def analyze_routes(
     origin_query: str,
     destination_query: str,
     load_weight_lb: float = 0.0,
     departure_time_utc: Optional[datetime] = None,
+    weather_by_coord: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run the full stateless weather-aware routing analysis pipeline."""
     if load_weight_lb < 0:
@@ -1210,12 +1329,44 @@ def analyze_routes(
             hours=HEATMAP_MAX_OFFSET_HOURS,
             seconds=max_duration_seconds,
         )
-        all_weather_series = fetch_weather_batch(
-            coords=flat_coords,
-            start_utc=base_departure,
-            end_utc=weather_end_utc,
-            session=session,
-        )
+        start_date_iso, end_date_iso = _compute_weather_date_window(base_departure, weather_end_utc)
+
+        all_weather_series: List[Optional[Dict[str, Any]]] = [None] * len(flat_coords)
+        missing_indices: List[int] = []
+        missing_coords: List[Tuple[float, float]] = []
+
+        if isinstance(weather_by_coord, dict) and weather_by_coord:
+            for idx, (lat, lon) in enumerate(flat_coords):
+                key = _coord_weather_key(lat, lon)
+                parsed = _parse_prefetched_weather_item(weather_by_coord.get(key))
+                if parsed is not None:
+                    all_weather_series[idx] = parsed
+                    _set_cached_weather(
+                        _weather_cache_key(lat, lon, start_date_iso, end_date_iso),
+                        parsed,
+                    )
+                else:
+                    missing_indices.append(idx)
+                    missing_coords.append((lat, lon))
+        else:
+            missing_indices = list(range(len(flat_coords)))
+            missing_coords = list(flat_coords)
+
+        if missing_coords:
+            if isinstance(weather_by_coord, dict) and weather_by_coord:
+                logger.warning(
+                    "Pre-fetched weather_by_coord missing %d/%d coordinates; fetching missing on server.",
+                    len(missing_coords),
+                    len(flat_coords),
+                )
+            fetched_series = fetch_weather_batch(
+                coords=missing_coords,
+                start_utc=base_departure,
+                end_utc=weather_end_utc,
+                session=session,
+            )
+            for idx, series in zip(missing_indices, fetched_series):
+                all_weather_series[idx] = series
 
     # Slice weather series back per route and score at requested departure time.
     route_bundles: List[Dict[str, Any]] = []

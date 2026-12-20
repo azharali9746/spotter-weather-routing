@@ -5,7 +5,7 @@ from django.contrib import admin
 from django.http import HttpResponse
 from django.urls import path, re_path
 
-from routing_api.views import analyze_routes_view
+from routing_api.views import analyze_routes_view, route_checkpoints_view
 
 
 def serve_spa(request):
@@ -25,6 +25,7 @@ def serve_spa(request):
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/route-checkpoints/', route_checkpoints_view, name='route-checkpoints'),
     path('api/analyze-routes/', analyze_routes_view, name='analyze-routes'),
     # SPA fallback for any path outside /api/, /admin/, and /static/.
     re_path(r'^(?!api/|admin/|static/).*$', serve_spa, name='spa-fallback'),
