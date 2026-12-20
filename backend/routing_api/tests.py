@@ -7,6 +7,7 @@ from rest_framework.test import APIClient
 
 from .services import (
     NOMINATIM_URL,
+    NWS_POINTS_URL,
     OPEN_METEO_BATCH_SIZE,
     OPEN_METEO_CHUNK_PAUSE_SECONDS,
     OPEN_METEO_RETRY_DELAYS,
@@ -203,12 +204,12 @@ class WeatherBatchTests(TestCase):
         mock_sleep.assert_called_once_with(OPEN_METEO_CHUNK_PAUSE_SECONDS)
 
     @patch("routing_api.services.time.sleep")
-    def test_retries_on_429_and_5xx_with_exponential_backoff(self, mock_sleep):
+    def test_retries_on_429_once_quickly(self, mock_sleep):
+        self.assertEqual(OPEN_METEO_RETRY_DELAYS, (1.5,))
         dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
         mock_session = MagicMock()
         mock_session.get.side_effect = [
             _mock_response({}, status_code=429),
-            _mock_response({}, status_code=503),
             _mock_response(
                 {
                     "hourly": {
@@ -230,31 +231,148 @@ class WeatherBatchTests(TestCase):
         )
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["wind_speed_mph"][0], 12.0)
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 2)
         self.assertEqual(
             [c.args[0] for c in mock_sleep.call_args_list],
-            list(OPEN_METEO_RETRY_DELAYS[:2]),
+            [1.5],
         )
 
     @patch("routing_api.services.time.sleep")
-    def test_exhausted_429_retries_raise_external_service_error(self, mock_sleep):
+    def test_exhausted_429_retries_non_us_raises_external_service_error(self, mock_sleep):
         dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
         mock_session = MagicMock()
         mock_session.get.return_value = _mock_response({}, status_code=429)
 
         with self.assertRaises(ExternalServiceError) as ctx:
+            # Non-US coordinate (London) cannot fall back to US NWS.
             fetch_weather_batch(
-                [(40.0, -88.0)],
+                [(51.5074, -0.1278)],
                 dep,
                 dep + timedelta(hours=1),
                 session=mock_session,
             )
         self.assertEqual(ctx.exception.status_code, 429)
-        self.assertEqual(mock_session.get.call_count, 4)
+        self.assertEqual(mock_session.get.call_count, 2)
         self.assertEqual(
             [c.args[0] for c in mock_sleep.call_args_list],
             list(OPEN_METEO_RETRY_DELAYS),
         )
+
+    @patch("routing_api.services.time.sleep")
+    def test_open_meteo_429_falls_back_to_nws_and_caches(self, mock_sleep):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        forecast_hourly_url = "https://api.weather.gov/gridpoints/LOT/75,72/forecast/hourly"
+
+        def fake_get(url, params=None, headers=None, timeout=15):
+            if "open-meteo.com" in url:
+                return _mock_response({}, status_code=429)
+            if url.startswith(NWS_POINTS_URL):
+                self.assertEqual(headers["User-Agent"], USER_AGENT)
+                return _mock_response(
+                    {"properties": {"forecastHourly": forecast_hourly_url}}
+                )
+            if url == forecast_hourly_url:
+                self.assertEqual(headers["User-Agent"], USER_AGENT)
+                return _mock_response(
+                    {
+                        "properties": {
+                            "periods": [
+                                {
+                                    "startTime": "2026-12-19T06:00:00-06:00",
+                                    "windSpeed": "15 to 25 mph",
+                                    "probabilityOfPrecipitation": {"value": 80},
+                                    "shortForecast": "Heavy Rain",
+                                },
+                                {
+                                    "startTime": "2026-12-19T07:00:00-06:00",
+                                    "windSpeed": "10 mph",
+                                    "probabilityOfPrecipitation": {"value": 60},
+                                    "shortForecast": "Chance Snow",
+                                },
+                            ]
+                        }
+                    }
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_get
+
+        first = fetch_weather_batch(
+            [(41.8781, -87.6298)],
+            dep,
+            dep + timedelta(hours=1),
+            session=mock_session,
+        )
+        self.assertEqual(len(first), 1)
+        series = first[0]
+        self.assertEqual(series["times"][0], datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(series["times"][1], datetime(2026, 12, 19, 13, 0, tzinfo=timezone.utc))
+        self.assertEqual(series["wind_speed_mph"], [25.0, 10.0])
+        self.assertGreaterEqual(series["rain_rate_in_hr"][0], 0.5)
+        self.assertEqual(series["snow_rate_in_hr"][0], 0.0)
+        self.assertEqual(series["rain_rate_in_hr"][1], 0.0)
+        self.assertGreaterEqual(series["snow_rate_in_hr"][1], 0.5)
+
+        # 2 Open-Meteo attempts (1 quick retry) + 1 NWS points + 1 NWS hourly = 4 calls.
+        self.assertEqual(mock_session.get.call_count, 4)
+        mock_sleep.assert_called_once_with(1.5)
+
+        # Repeat analysis with same rounded (lat, lon) hits cache (0 extra requests).
+        second = fetch_weather_batch(
+            [(41.8762, -87.6261)],
+            dep,
+            dep + timedelta(hours=1),
+            session=mock_session,
+        )
+        self.assertEqual(mock_session.get.call_count, 4)
+        self.assertEqual(second[0]["wind_speed_mph"], [25.0, 10.0])
+
+    @patch("routing_api.services.time.sleep")
+    def test_nws_fallback_reuses_same_grid_forecast_url(self, mock_sleep):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        forecast_hourly_url = "https://api.weather.gov/gridpoints/LOT/75,72/forecast/hourly"
+        hourly_calls = 0
+
+        def fake_get(url, params=None, headers=None, timeout=15):
+            nonlocal hourly_calls
+            if "open-meteo.com" in url:
+                return _mock_response({}, status_code=429)
+            if url.startswith(NWS_POINTS_URL):
+                return _mock_response(
+                    {"properties": {"forecastHourly": forecast_hourly_url}}
+                )
+            if url == forecast_hourly_url:
+                hourly_calls += 1
+                return _mock_response(
+                    {
+                        "properties": {
+                            "periods": [
+                                {
+                                    "startTime": "2026-12-19T12:00:00Z",
+                                    "windSpeed": "8 mph",
+                                    "probabilityOfPrecipitation": {"value": 0},
+                                    "shortForecast": "Sunny",
+                                }
+                            ]
+                        }
+                    }
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_get
+
+        result = fetch_weather_batch(
+            [(41.88, -87.63), (41.89, -87.64)],
+            dep,
+            dep + timedelta(hours=1),
+            session=mock_session,
+        )
+        self.assertEqual(len(result), 2)
+        self.assertEqual(hourly_calls, 1)
+        self.assertEqual(result[0]["wind_speed_mph"], [8.0])
+        self.assertEqual(result[1]["wind_speed_mph"], [8.0])
 
     def test_weather_cache_reuses_rounded_coordinates(self):
         dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
