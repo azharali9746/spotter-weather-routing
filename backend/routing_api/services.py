@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -44,9 +47,16 @@ MM_TO_INCHES = 25.4
 CM_TO_INCHES = 2.54
 
 MAX_ROUTES = 3
-OPEN_METEO_BATCH_SIZE = 50
+OPEN_METEO_BATCH_SIZE = 15
+OPEN_METEO_RETRY_DELAYS = (1.5, 3.0, 6.0)
+OPEN_METEO_CHUNK_PAUSE_SECONDS = 0.5
+WEATHER_CACHE_TTL_SECONDS = 1800
+WEATHER_CACHE_MAX_ENTRIES = 1000
 HEATMAP_MAX_OFFSET_HOURS = 48
 OPEN_METEO_MAX_FORECAST_DAYS = 16
+
+_weather_cache_lock = threading.Lock()
+_weather_cache: OrderedDict[Tuple[float, float, str, str], Tuple[float, Dict[str, Any]]] = OrderedDict()
 
 
 class RoutingServiceError(Exception):
@@ -401,6 +411,121 @@ def _safe_float(value: Any) -> float:
         return 0.0
 
 
+def clear_weather_cache() -> None:
+    """Clear the in-memory Open-Meteo coordinate weather cache."""
+    with _weather_cache_lock:
+        _weather_cache.clear()
+
+
+def _weather_cache_key(
+    lat: float,
+    lon: float,
+    start_date_iso: str,
+    end_date_iso: str,
+) -> Tuple[float, float, str, str]:
+    return (round(lat, 2), round(lon, 2), start_date_iso, end_date_iso)
+
+
+def _get_cached_weather(key: Tuple[float, float, str, str]) -> Optional[Dict[str, Any]]:
+    now = time.monotonic()
+    with _weather_cache_lock:
+        entry = _weather_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, series = entry
+        if now >= expires_at:
+            del _weather_cache[key]
+            return None
+        _weather_cache.move_to_end(key)
+        return series
+
+
+def _set_cached_weather(key: Tuple[float, float, str, str], series: Dict[str, Any]) -> None:
+    expires_at = time.monotonic() + WEATHER_CACHE_TTL_SECONDS
+    with _weather_cache_lock:
+        _weather_cache[key] = (expires_at, series)
+        _weather_cache.move_to_end(key)
+        while len(_weather_cache) > WEATHER_CACHE_MAX_ENTRIES:
+            _weather_cache.popitem(last=False)
+
+
+def _parse_open_meteo_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    hourly = item.get("hourly") or {}
+    raw_times = hourly.get("time") or []
+    parsed_times: List[datetime] = []
+    for ts in raw_times:
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        parsed_times.append(dt.astimezone(timezone.utc))
+
+    winds = [_safe_float(v) for v in (hourly.get("wind_speed_10m") or [])]
+    rains_in_hr = [_safe_float(v) / MM_TO_INCHES for v in (hourly.get("rain") or [])]
+    snows_in_hr = [_safe_float(v) / CM_TO_INCHES for v in (hourly.get("snowfall") or [])]
+
+    return {
+        "times": parsed_times,
+        "wind_speed_mph": winds,
+        "rain_rate_in_hr": rains_in_hr,
+        "snow_rate_in_hr": snows_in_hr,
+    }
+
+
+def _request_open_meteo_chunk(
+    http: requests.Session,
+    params: Dict[str, str],
+) -> Any:
+    """Request one Open-Meteo chunk with exponential backoff on 429 and 5xx."""
+    max_attempts = len(OPEN_METEO_RETRY_DELAYS) + 1
+    for attempt in range(max_attempts):
+        try:
+            resp = http.get(OPEN_METEO_URL, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            status_code = getattr(resp, "status_code", None)
+            if isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
+                if attempt < len(OPEN_METEO_RETRY_DELAYS):
+                    delay = OPEN_METEO_RETRY_DELAYS[attempt]
+                    logger.warning(
+                        "Open-Meteo returned HTTP %s (attempt %d/%d); retrying in %.1fs.",
+                        status_code,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise ExternalServiceError(
+                    f"Open-Meteo weather service error: HTTP {status_code} after {max_attempts} attempts.",
+                    status_code=429 if status_code == 429 else 502,
+                )
+            resp.raise_for_status()
+            return resp.json()
+        except requests.Timeout as exc:
+            raise ExternalServiceError("Open-Meteo weather request timed out.", 504) from exc
+        except requests.HTTPError as exc:
+            resp_status = getattr(getattr(exc, "response", None), "status_code", None)
+            if isinstance(resp_status, int) and (resp_status == 429 or resp_status >= 500):
+                if attempt < len(OPEN_METEO_RETRY_DELAYS):
+                    delay = OPEN_METEO_RETRY_DELAYS[attempt]
+                    logger.warning(
+                        "Open-Meteo returned HTTP %s (attempt %d/%d); retrying in %.1fs.",
+                        resp_status,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise ExternalServiceError(
+                    f"Open-Meteo weather service error: HTTP {resp_status} after {max_attempts} attempts.",
+                    status_code=429 if resp_status == 429 else 502,
+                ) from exc
+            raise ExternalServiceError(f"Open-Meteo weather service error: {exc}") from exc
+        except (requests.RequestException, ValueError) as exc:
+            raise ExternalServiceError(f"Open-Meteo weather service error: {exc}") from exc
+
+    raise ExternalServiceError("Open-Meteo weather service error: retries exhausted.")
+
+
 def fetch_weather_batch(
     coords: Sequence[Tuple[float, float]],
     start_utc: datetime,
@@ -408,6 +533,10 @@ def fetch_weather_batch(
     session: Optional[requests.Session] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch batched hourly weather from Open-Meteo for a list of (lat, lon) pairs.
+
+    Uses an in-memory TTL cache keyed by rounded (lat, lon) to 2 decimal places
+    and date range, chunks misses at 15 coordinates per request, pauses 0.5s
+    between chunks, and retries HTTP 429 / 5xx responses with exponential backoff.
 
     Requests `wind_speed_unit=mph` with default metric precipitation so:
     - wind_speed_10m is in mph
@@ -421,14 +550,31 @@ def fetch_weather_batch(
     max_allowed_date = now_utc.date() + timedelta(days=OPEN_METEO_MAX_FORECAST_DAYS - 1)
     start_date = min(start_utc.date(), max_allowed_date)
     end_date = min(max(end_utc.date(), start_date), max_allowed_date)
+    start_date_iso = start_date.isoformat()
+    end_date_iso = end_date.isoformat()
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(coords)
+    missing: List[Tuple[int, float, float, Tuple[float, float, str, str]]] = []
+
+    for idx, (lat, lon) in enumerate(coords):
+        key = _weather_cache_key(lat, lon, start_date_iso, end_date_iso)
+        cached = _get_cached_weather(key)
+        if cached is not None:
+            results[idx] = cached
+        else:
+            missing.append((idx, lat, lon, key))
+
+    if not missing:
+        return [item for item in results if item is not None]
 
     http = session or _make_session()
-    results: List[Dict[str, Any]] = []
+    for chunk_idx, offset in enumerate(range(0, len(missing), OPEN_METEO_BATCH_SIZE)):
+        if chunk_idx > 0:
+            time.sleep(OPEN_METEO_CHUNK_PAUSE_SECONDS)
 
-    for offset in range(0, len(coords), OPEN_METEO_BATCH_SIZE):
-        chunk = coords[offset : offset + OPEN_METEO_BATCH_SIZE]
-        lat_param = ",".join(f"{lat:.5f}" for lat, _ in chunk)
-        lon_param = ",".join(f"{lon:.5f}" for _, lon in chunk)
+        chunk = missing[offset : offset + OPEN_METEO_BATCH_SIZE]
+        lat_param = ",".join(f"{lat:.5f}" for _, lat, _, _ in chunk)
+        lon_param = ",".join(f"{lon:.5f}" for _, _, lon, _ in chunk)
 
         params = {
             "latitude": lat_param,
@@ -436,49 +582,23 @@ def fetch_weather_batch(
             "hourly": "wind_speed_10m,rain,snowfall",
             "wind_speed_unit": "mph",
             "timezone": "UTC",
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
+            "start_date": start_date_iso,
+            "end_date": end_date_iso,
         }
 
-        try:
-            resp = http.get(OPEN_METEO_URL, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-            resp.raise_for_status()
-            payload = resp.json()
-        except requests.Timeout as exc:
-            raise ExternalServiceError("Open-Meteo weather request timed out.", 504) from exc
-        except (requests.RequestException, ValueError) as exc:
-            raise ExternalServiceError(f"Open-Meteo weather service error: {exc}") from exc
-
+        payload = _request_open_meteo_chunk(http, params)
         items = payload if isinstance(payload, list) else [payload]
         if len(items) != len(chunk):
             raise ExternalServiceError(
                 f"Open-Meteo returned {len(items)} locations for batch of {len(chunk)}."
             )
 
-        for item in items:
-            hourly = item.get("hourly") or {}
-            raw_times = hourly.get("time") or []
-            parsed_times: List[datetime] = []
-            for ts in raw_times:
-                dt = datetime.fromisoformat(ts)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                parsed_times.append(dt.astimezone(timezone.utc))
+        for (orig_idx, _, _, key), item in zip(chunk, items):
+            series = _parse_open_meteo_item(item)
+            _set_cached_weather(key, series)
+            results[orig_idx] = series
 
-            winds = [_safe_float(v) for v in (hourly.get("wind_speed_10m") or [])]
-            rains_in_hr = [_safe_float(v) / MM_TO_INCHES for v in (hourly.get("rain") or [])]
-            snows_in_hr = [_safe_float(v) / CM_TO_INCHES for v in (hourly.get("snowfall") or [])]
-
-            results.append(
-                {
-                    "times": parsed_times,
-                    "wind_speed_mph": winds,
-                    "rain_rate_in_hr": rains_in_hr,
-                    "snow_rate_in_hr": snows_in_hr,
-                }
-            )
-
-    return results
+    return [item for item in results if item is not None]
 
 
 def lookup_weather_at_eta(series: Dict[str, Any], eta_utc: datetime) -> Tuple[float, float, float]:

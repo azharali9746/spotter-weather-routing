@@ -7,12 +7,16 @@ from rest_framework.test import APIClient
 
 from .services import (
     NOMINATIM_URL,
+    OPEN_METEO_BATCH_SIZE,
+    OPEN_METEO_CHUNK_PAUSE_SECONDS,
+    OPEN_METEO_RETRY_DELAYS,
     PHOTON_TIMEOUT_SECONDS,
     PHOTON_URL,
     USER_AGENT,
     ExternalServiceError,
     GeocodingError,
     choose_sampling_interval_miles,
+    clear_weather_cache,
     fetch_weather_batch,
     geocode_place,
     sample_route_checkpoints,
@@ -129,6 +133,9 @@ class GeocodingTests(TestCase):
 
 
 class WeatherBatchTests(TestCase):
+    def setUp(self):
+        clear_weather_cache()
+
     def test_snowfall_and_rain_unit_conversion(self):
         mock_session = MagicMock()
         mock_session.get.return_value = _mock_response(
@@ -160,10 +167,130 @@ class WeatherBatchTests(TestCase):
         self.assertEqual(called_params["wind_speed_unit"], "mph")
         self.assertNotIn("precipitation_unit", called_params)
 
+    @patch("routing_api.services.time.sleep")
+    def test_batch_chunks_at_15_with_pause(self, mock_sleep):
+        self.assertEqual(OPEN_METEO_BATCH_SIZE, 15)
+        coords = [(35.0 + i * 0.1, -90.0 - i * 0.1) for i in range(20)]
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+
+        def fake_get(url, params=None, timeout=15):
+            count = len(params["latitude"].split(","))
+            return _mock_response(
+                [
+                    {
+                        "hourly": {
+                            "time": ["2026-12-19T12:00"],
+                            "wind_speed_10m": [10.0],
+                            "rain": [0.0],
+                            "snowfall": [0.0],
+                        }
+                    }
+                    for _ in range(count)
+                ]
+            )
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_get
+
+        result = fetch_weather_batch(coords, dep, dep + timedelta(hours=1), session=mock_session)
+        self.assertEqual(len(result), 20)
+        self.assertEqual(mock_session.get.call_count, 2)
+        chunk_sizes = [
+            len(call.kwargs["params"]["latitude"].split(","))
+            for call in mock_session.get.call_args_list
+        ]
+        self.assertEqual(chunk_sizes, [15, 5])
+        mock_sleep.assert_called_once_with(OPEN_METEO_CHUNK_PAUSE_SECONDS)
+
+    @patch("routing_api.services.time.sleep")
+    def test_retries_on_429_and_5xx_with_exponential_backoff(self, mock_sleep):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            _mock_response({}, status_code=429),
+            _mock_response({}, status_code=503),
+            _mock_response(
+                {
+                    "hourly": {
+                        "time": ["2026-12-19T12:00"],
+                        "wind_speed_10m": [12.0],
+                        "rain": [0.0],
+                        "snowfall": [0.0],
+                    }
+                },
+                status_code=200,
+            ),
+        ]
+
+        result = fetch_weather_batch(
+            [(40.0, -88.0)],
+            dep,
+            dep + timedelta(hours=1),
+            session=mock_session,
+        )
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["wind_speed_mph"][0], 12.0)
+        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(
+            [c.args[0] for c in mock_sleep.call_args_list],
+            list(OPEN_METEO_RETRY_DELAYS[:2]),
+        )
+
+    @patch("routing_api.services.time.sleep")
+    def test_exhausted_429_retries_raise_external_service_error(self, mock_sleep):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        mock_session = MagicMock()
+        mock_session.get.return_value = _mock_response({}, status_code=429)
+
+        with self.assertRaises(ExternalServiceError) as ctx:
+            fetch_weather_batch(
+                [(40.0, -88.0)],
+                dep,
+                dep + timedelta(hours=1),
+                session=mock_session,
+            )
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertEqual(mock_session.get.call_count, 4)
+        self.assertEqual(
+            [c.args[0] for c in mock_sleep.call_args_list],
+            list(OPEN_METEO_RETRY_DELAYS),
+        )
+
+    def test_weather_cache_reuses_rounded_coordinates(self):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        mock_session = MagicMock()
+        mock_session.get.return_value = _mock_response(
+            {
+                "hourly": {
+                    "time": ["2026-12-19T12:00"],
+                    "wind_speed_10m": [18.0],
+                    "rain": [0.0],
+                    "snowfall": [0.0],
+                }
+            }
+        )
+
+        first = fetch_weather_batch(
+            [(41.8781, -87.6298)],
+            dep,
+            dep + timedelta(hours=1),
+            session=mock_session,
+        )
+        # Rounds to the same 2 decimal places (41.88, -87.63) -> cache hit.
+        second = fetch_weather_batch(
+            [(41.8762, -87.6261)],
+            dep,
+            dep + timedelta(hours=1),
+            session=mock_session,
+        )
+        self.assertEqual(mock_session.get.call_count, 1)
+        self.assertEqual(first[0]["wind_speed_mph"], second[0]["wind_speed_mph"])
+
 
 class AnalyzeRoutesAPITests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        clear_weather_cache()
 
     def test_validation_errors(self):
         r1 = self.client.post("/api/analyze-routes/", {}, format="json")
@@ -190,7 +317,10 @@ class AnalyzeRoutesAPITests(TestCase):
 
         # Route 1: heavy wind (46 mph -> NO_TRAVEL with 40,000 lb load)
         # Route 2: calm wind (10 mph -> LOW)
+        weather_cursor = 0
+
         def fake_get(url, params=None, timeout=15):
+            nonlocal weather_cursor
             if "photon.komoot.io" in url:
                 q = params["q"]
                 if "Chicago" in q:
@@ -243,7 +373,7 @@ class AnalyzeRoutesAPITests(TestCase):
                 # First 11 checkpoints belong to route 1 (100mi @ 10mi interval); next 12 belong to route 2 (110mi @ 10mi interval)
                 items = []
                 for idx in range(len(lats)):
-                    is_route_1 = idx < 11
+                    is_route_1 = (weather_cursor + idx) < 11
                     wind = 46.0 if is_route_1 else 10.0
                     items.append(
                         {
@@ -255,6 +385,7 @@ class AnalyzeRoutesAPITests(TestCase):
                             }
                         }
                     )
+                weather_cursor += len(lats)
                 return _mock_response(items)
             raise AssertionError(f"Unexpected URL: {url}")
 

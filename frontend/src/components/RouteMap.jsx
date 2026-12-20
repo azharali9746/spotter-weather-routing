@@ -9,36 +9,7 @@ import {
   computeRoutesBounds,
 } from '../utils/geometry.js';
 
-const OSM_TILES = ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'];
-
-const BASEMAP_STYLE = {
-  version: 8,
-  sources: {
-    basemap: {
-      type: 'raster',
-      tiles: OSM_TILES,
-      tileSize: 256,
-      attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors',
-    },
-  },
-  layers: [
-    {
-      id: 'map-background',
-      type: 'background',
-      paint: {
-        'background-color': '#eef2f6',
-      },
-    },
-    {
-      id: 'basemap-layer',
-      type: 'raster',
-      source: 'basemap',
-      minzoom: 0,
-      maxzoom: 19,
-    },
-  ],
-};
+const BASEMAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 
 const RISK_COLOR_EXPRESSION = [
   'match',
@@ -167,7 +138,7 @@ export default function RouteMap({
 
     const map = new maplibregl.Map({
       container: containerRef.current,
-      style: BASEMAP_STYLE,
+      style: BASEMAP_STYLE_URL,
       center: [-95.5, 38.5],
       zoom: 3.7,
     });
