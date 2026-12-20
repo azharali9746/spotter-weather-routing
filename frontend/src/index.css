@@ -826,6 +826,12 @@ body,
   background: #1d4ed8;
 }
 
+.heatmap-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .heatmap-grid {
   display: grid;
   grid-template-columns: repeat(49, minmax(0, 1fr));
@@ -900,7 +906,35 @@ body,
     min-height: 450px;
   }
 
-  .heatmap-grid {
-    overflow-x: auto;
+  .heatmap-grid,
+  .heatmap-axis {
+    min-width: 490px;
+  }
+}
+
+@media (max-width: 520px) {
+  .map-legend {
+    top: 10px;
+    left: 10px;
+    right: 54px;
+    gap: 6px 8px;
+    padding: 6px 9px;
+  }
+
+  .map-actions {
+    top: auto;
+    bottom: 34px;
+    right: 10px;
+  }
+
+  .map-route-pill {
+    bottom: 34px;
+    left: 10px;
+    max-width: calc(100% - 130px);
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 6px 10px;
+    font-size: 11px;
   }
 }

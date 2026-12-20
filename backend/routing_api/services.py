@@ -1171,7 +1171,12 @@ def _parse_prefetched_weather_item(item: Any) -> Optional[Dict[str, Any]]:
         return None
 
     if "hourly" in item and isinstance(item["hourly"], dict):
-        series = _parse_open_meteo_item(item)
+        if not isinstance(item["hourly"].get("time"), list):
+            return None
+        try:
+            series = _parse_open_meteo_item(item)
+        except (ValueError, TypeError):
+            return None
         return series if series["times"] else None
 
     raw_times = item.get("times")

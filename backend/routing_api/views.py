@@ -1,5 +1,7 @@
 """API views for weather-aware truck routing."""
 
+import math
+
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -89,9 +91,9 @@ def analyze_routes_view(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-    if load_weight_lb < 0:
+    if not math.isfinite(load_weight_lb) or load_weight_lb < 0:
         return Response(
-            {"error": "'load_weight_lb' must be greater than or equal to 0."},
+            {"error": "'load_weight_lb' must be a finite number greater than or equal to 0."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 

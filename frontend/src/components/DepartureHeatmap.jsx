@@ -75,45 +75,47 @@ export default function DepartureHeatmap({ heatmap, onApplyDepartureTime, disabl
         </div>
       </div>
 
-      <div
-        className="heatmap-grid"
-        role="list"
-        onMouseLeave={() => setHoveredIdx(null)}
-      >
-        {heatmap.map((entry, idx) => {
-          const meta = getRiskMeta(entry.max_risk_label ?? entry.max_risk_level);
-          const isActive = idx === activeIdx;
-          return (
-            <button
-              key={entry.offset_hour}
-              type="button"
-              role="listitem"
-              className={`heatmap-cell ${isActive ? 'heatmap-cell--active' : ''}`}
-              style={{
-                height: getCellHeight(entry),
-                backgroundColor: meta.color,
-                opacity: pinnedIdx !== null && pinnedIdx !== idx && hoveredIdx === null ? 0.65 : 1,
-              }}
-              aria-label={`+${entry.offset_hour} hours: ${meta.label}, best route ${entry.best_route_id}`}
-              title={`+${entry.offset_hour}h (${formatUtcShort(entry.departure_time_utc)}) — ${meta.label}`}
-              onMouseEnter={() => setHoveredIdx(idx)}
-              onFocus={() => setHoveredIdx(idx)}
-              onClick={() => setPinnedIdx(pinnedIdx === idx ? null : idx)}
-            />
-          );
-        })}
-      </div>
+      <div className="heatmap-scroll">
+        <div
+          className="heatmap-grid"
+          role="list"
+          onMouseLeave={() => setHoveredIdx(null)}
+        >
+          {heatmap.map((entry, idx) => {
+            const meta = getRiskMeta(entry.max_risk_label ?? entry.max_risk_level);
+            const isActive = idx === activeIdx;
+            return (
+              <button
+                key={entry.offset_hour}
+                type="button"
+                role="listitem"
+                className={`heatmap-cell ${isActive ? 'heatmap-cell--active' : ''}`}
+                style={{
+                  height: getCellHeight(entry),
+                  backgroundColor: meta.color,
+                  opacity: pinnedIdx !== null && pinnedIdx !== idx && hoveredIdx === null ? 0.65 : 1,
+                }}
+                aria-label={`+${entry.offset_hour} hours: ${meta.label}, best route ${entry.best_route_id}`}
+                title={`+${entry.offset_hour}h (${formatUtcShort(entry.departure_time_utc)}) — ${meta.label}`}
+                onMouseEnter={() => setHoveredIdx(idx)}
+                onFocus={() => setHoveredIdx(idx)}
+                onClick={() => setPinnedIdx(pinnedIdx === idx ? null : idx)}
+              />
+            );
+          })}
+        </div>
 
-      <div className="heatmap-axis">
-        <span>+0h</span>
-        <span>+6h</span>
-        <span>+12h</span>
-        <span>+18h</span>
-        <span>+24h</span>
-        <span>+30h</span>
-        <span>+36h</span>
-        <span>+42h</span>
-        <span>+48h</span>
+        <div className="heatmap-axis">
+          <span>+0h</span>
+          <span>+6h</span>
+          <span>+12h</span>
+          <span>+18h</span>
+          <span>+24h</span>
+          <span>+30h</span>
+          <span>+36h</span>
+          <span>+42h</span>
+          <span>+48h</span>
+        </div>
       </div>
     </section>
   );

@@ -517,6 +517,14 @@ class AnalyzeRoutesAPITests(TestCase):
         )
         self.assertEqual(r3.status_code, 400)
 
+        for bad_weight in ("nan", "inf", "-inf"):
+            r_wt = self.client.post(
+                "/api/analyze-routes/",
+                {"origin": "Chicago, IL", "destination": "Dallas, TX", "load_weight_lb": bad_weight},
+                format="json",
+            )
+            self.assertEqual(r_wt.status_code, 400)
+
     @patch("routing_api.services._make_session")
     def test_full_pipeline_ranking_and_heatmap(self, mock_make_session):
         dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
@@ -830,3 +838,90 @@ class AnalyzeRoutesAPITests(TestCase):
         self.assertEqual(cps[0]["wind_speed_mph"], 12.0)
         self.assertEqual(cps[1]["wind_speed_mph"], 20.0)
         self.assertEqual(cps[2]["wind_speed_mph"], 20.0)
+
+    @patch("routing_api.services._make_session")
+    def test_malformed_prefetched_hourly_time_falls_back_cleanly(self, mock_make_session):
+        dep = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        hours = [(dep + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(60)]
+        fetched_counts = []
+
+        def fake_get(url, params=None, headers=None, timeout=15):
+            if "photon.komoot.io" in url:
+                q = params["q"]
+                if "Chicago" in q:
+                    return _mock_response(
+                        {
+                            "features": [
+                                {
+                                    "geometry": {"coordinates": [-87.6298, 41.8781]},
+                                    "properties": {"name": "Chicago", "state": "Illinois", "country": "US"},
+                                }
+                            ]
+                        }
+                    )
+                return _mock_response(
+                    {
+                        "features": [
+                            {
+                                "geometry": {"coordinates": [-89.6501, 39.7817]},
+                                "properties": {"name": "Springfield", "state": "Illinois", "country": "US"},
+                            }
+                        ]
+                    }
+                )
+            if "project-osrm.org" in url:
+                return _mock_response(
+                    {
+                        "code": "Ok",
+                        "routes": [
+                            {
+                                "distance": 32186.88,  # 20 mi -> 3 checkpoints
+                                "duration": 1800.0,
+                                "legs": [{"summary": "I-55"}],
+                                "geometry": {
+                                    "coordinates": [[-87.6298, 41.8781], [-89.6501, 39.7817]]
+                                },
+                            }
+                        ],
+                    }
+                )
+            if "open-meteo.com" in url:
+                count = len(params["latitude"].split(","))
+                fetched_counts.append(count)
+                return _mock_response(
+                    [
+                        {
+                            "hourly": {
+                                "time": hours,
+                                "wind_speed_10m": [14.0] * len(hours),
+                                "rain": [0.0] * len(hours),
+                                "snowfall": [0.0] * len(hours),
+                            }
+                        }
+                        for _ in range(count)
+                    ]
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = fake_get
+        mock_make_session.return_value.__enter__.return_value = mock_session
+
+        # One non-list time value and one invalid ISO string must trigger fallback, not 500.
+        resp = self.client.post(
+            "/api/analyze-routes/",
+            {
+                "origin": "Chicago, IL",
+                "destination": "Springfield, IL",
+                "load_weight_lb": 40000,
+                "departure_time": "2026-12-19T12:00:00Z",
+                "weather_by_coord": {
+                    "41.88,-87.63": {"hourly": {"time": "bad"}},
+                    "39.78,-89.65": {"hourly": {"time": ["not-a-date"]}},
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(fetched_counts, [3])
+        self.assertEqual(resp.json()["routes"][0]["checkpoints"][0]["wind_speed_mph"], 14.0)

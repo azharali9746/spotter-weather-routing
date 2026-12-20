@@ -146,6 +146,7 @@ export default function App() {
 
         {result?.heatmap && result.heatmap.length > 0 && (
           <DepartureHeatmap
+            key={analysisId}
             heatmap={result.heatmap}
             onApplyDepartureTime={handleApplyHeatmapDeparture}
             disabled={loading}
