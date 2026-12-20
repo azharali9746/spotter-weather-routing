@@ -6,10 +6,12 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from .services import (
+    GEOCODE_TIMEOUT_SECONDS,
     NOMINATIM_URL,
     NWS_POINTS_URL,
     OPEN_METEO_BATCH_SIZE,
     OPEN_METEO_CHUNK_PAUSE_SECONDS,
+    OPEN_METEO_GEOCODING_URL,
     OPEN_METEO_RETRY_DELAYS,
     PHOTON_TIMEOUT_SECONDS,
     PHOTON_URL,
@@ -17,6 +19,7 @@ from .services import (
     ExternalServiceError,
     GeocodingError,
     choose_sampling_interval_miles,
+    clear_geocode_cache,
     clear_weather_cache,
     fetch_weather_batch,
     geocode_place,
@@ -59,6 +62,9 @@ class SamplingTests(TestCase):
 
 
 class GeocodingTests(TestCase):
+    def setUp(self):
+        clear_geocode_cache()
+
     def test_photon_success_skips_nominatim(self):
         mock_session = MagicMock()
         mock_session.get.return_value = _mock_response(
@@ -121,16 +127,98 @@ class GeocodingTests(TestCase):
             geocode_place("Nowhereville, ZZ", session=mock_session)
         self.assertEqual(mock_session.get.call_count, 2)
 
-    def test_both_geocoders_failing_raises_external_service_error(self):
+    def test_all_geocoders_failing_non_hub_raises_external_service_error(self):
         mock_session = MagicMock()
         mock_session.get.side_effect = [
             requests.ConnectionError("Connection refused"),
             requests.Timeout("Nominatim timed out"),
+            requests.Timeout("Open-Meteo timed out"),
         ]
 
         with self.assertRaises(ExternalServiceError) as ctx:
-            geocode_place("Chicago, IL", session=mock_session)
+            geocode_place("Fictionaltown, ZZ", session=mock_session)
         self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(mock_session.get.call_count, 3)
+
+    def test_geocode_cache_reuses_normalized_query(self):
+        mock_session = MagicMock()
+        mock_session.get.return_value = _mock_response(
+            {
+                "features": [
+                    {
+                        "geometry": {"coordinates": [-96.797, 32.7767]},
+                        "properties": {"name": "Dallas", "state": "Texas", "country": "US"},
+                    }
+                ]
+            }
+        )
+
+        first = geocode_place("Dallas, TX", session=mock_session)
+        second = geocode_place("  dallas,   tx ", session=mock_session)
+        self.assertEqual(mock_session.get.call_count, 1)
+        self.assertEqual(first["lat"], second["lat"])
+        self.assertEqual(first["lon"], second["lon"])
+        self.assertEqual(second["query"], "dallas,   tx")
+
+    def test_nominatim_html_falls_back_to_open_meteo_geocoding(self):
+        html_resp = _mock_response({}, status_code=429)
+        html_resp.headers = {"Content-Type": "text/html; charset=utf-8"}
+        html_resp.text = "\n<html><body>Access blocked</body></html>"
+
+        om_resp = _mock_response(
+            {
+                "results": [
+                    {
+                        "name": "Chicago",
+                        "admin1": "Illinois",
+                        "country": "United States",
+                        "latitude": 41.85003,
+                        "longitude": -87.65005,
+                    }
+                ]
+            }
+        )
+
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            requests.ConnectionError("Connection refused"),
+            html_resp,
+            om_resp,
+        ]
+
+        with self.assertLogs("routing_api.services", level="WARNING") as cm:
+            result = geocode_place("Chicago, IL", session=mock_session)
+
+        self.assertEqual(result["name"], "Chicago, Illinois, United States")
+        self.assertEqual(result["lat"], 41.85003)
+        self.assertEqual(result["lon"], -87.65005)
+        self.assertEqual(mock_session.get.call_count, 3)
+
+        om_call = mock_session.get.call_args_list[2]
+        self.assertEqual(om_call.args[0], OPEN_METEO_GEOCODING_URL)
+        self.assertEqual(
+            om_call.kwargs["params"],
+            {"name": "Chicago, IL", "count": 1, "format": "json"},
+        )
+        self.assertEqual(om_call.kwargs["timeout"], GEOCODE_TIMEOUT_SECONDS)
+
+        log_output = "\n".join(cm.output)
+        self.assertIn("HTTP 429", log_output)
+        self.assertIn("Access blocked", log_output)
+
+    def test_freight_hub_fallback_when_all_geocoders_fail(self):
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [
+            requests.ConnectionError("Photon refused"),
+            requests.ConnectionError("Nominatim failed"),
+            requests.ConnectionError("Open-Meteo failed"),
+        ]
+
+        result = geocode_place("Chicago, IL", session=mock_session)
+        self.assertEqual(result["lat"], 41.8781)
+        self.assertEqual(result["lon"], -87.6298)
+        self.assertEqual(result["name"], "Chicago, Illinois, United States")
+        self.assertEqual(mock_session.get.call_count, 3)
 
 
 class WeatherBatchTests(TestCase):
@@ -408,6 +496,7 @@ class WeatherBatchTests(TestCase):
 class AnalyzeRoutesAPITests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        clear_geocode_cache()
         clear_weather_cache()
 
     def test_validation_errors(self):

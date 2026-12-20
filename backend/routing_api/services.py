@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -33,6 +34,7 @@ from routing.risk import (
 
 PHOTON_URL = "https://photon.komoot.io/api/"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 OSRM_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 NWS_POINTS_URL = "https://api.weather.gov/points"
@@ -40,6 +42,7 @@ NWS_POINTS_URL = "https://api.weather.gov/points"
 USER_AGENT = "SpotterWeatherRouting/1.0 (https://spotter-weather-routing.onrender.com)"
 NWS_HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/geo+json"}
 PHOTON_TIMEOUT_SECONDS = 5
+GEOCODE_TIMEOUT_SECONDS = 5
 REQUEST_TIMEOUT_SECONDS = 15
 
 logger = logging.getLogger(__name__)
@@ -55,10 +58,29 @@ OPEN_METEO_RETRY_DELAYS = (1.5,)
 OPEN_METEO_CHUNK_PAUSE_SECONDS = 0.5
 WEATHER_CACHE_TTL_SECONDS = 1800
 WEATHER_CACHE_MAX_ENTRIES = 1000
+GEOCODE_CACHE_MAX_ENTRIES = 1000
 HEATMAP_MAX_OFFSET_HOURS = 48
 OPEN_METEO_MAX_FORECAST_DAYS = 16
 
 _WIND_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+_US_FREIGHT_HUBS: Dict[str, Dict[str, Any]] = {
+    "chicago, il": {"name": "Chicago, Illinois, United States", "lat": 41.8781, "lon": -87.6298},
+    "dallas, tx": {"name": "Dallas, Texas, United States", "lat": 32.7767, "lon": -96.797},
+    "houston, tx": {"name": "Houston, Texas, United States", "lat": 29.7604, "lon": -95.3698},
+    "atlanta, ga": {"name": "Atlanta, Georgia, United States", "lat": 33.749, "lon": -84.388},
+    "los angeles, ca": {"name": "Los Angeles, California, United States", "lat": 34.0522, "lon": -118.2437},
+    "new york, ny": {"name": "New York, New York, United States", "lat": 40.7128, "lon": -74.006},
+    "denver, co": {"name": "Denver, Colorado, United States", "lat": 39.7392, "lon": -104.9903},
+    "seattle, wa": {"name": "Seattle, Washington, United States", "lat": 47.6062, "lon": -122.3321},
+    "miami, fl": {"name": "Miami, Florida, United States", "lat": 25.7617, "lon": -80.1918},
+    "phoenix, az": {"name": "Phoenix, Arizona, United States", "lat": 33.4484, "lon": -112.074},
+    "memphis, tn": {"name": "Memphis, Tennessee, United States", "lat": 35.1495, "lon": -90.049},
+    "kansas city, mo": {"name": "Kansas City, Missouri, United States", "lat": 39.0997, "lon": -94.5786},
+}
+
+_geocode_cache_lock = threading.Lock()
+_geocode_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 
 _weather_cache_lock = threading.Lock()
 _weather_cache: OrderedDict[Tuple[float, float, str, str], Tuple[float, Dict[str, Any]]] = OrderedDict()
@@ -117,6 +139,75 @@ def parse_departure_time(value: Optional[str]) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def clear_geocode_cache() -> None:
+    """Clear the in-memory geocoding cache."""
+    with _geocode_cache_lock:
+        _geocode_cache.clear()
+
+
+def _normalize_geocode_query(query: str) -> str:
+    return " ".join(query.strip().lower().split())
+
+
+def _get_cached_geocode(norm_key: str, query: str) -> Optional[Dict[str, Any]]:
+    with _geocode_cache_lock:
+        entry = _geocode_cache.get(norm_key)
+        if entry is None:
+            return None
+        _geocode_cache.move_to_end(norm_key)
+        return {**entry, "query": query}
+
+
+def _set_cached_geocode(norm_key: str, result: Dict[str, Any]) -> None:
+    with _geocode_cache_lock:
+        _geocode_cache[norm_key] = dict(result)
+        _geocode_cache.move_to_end(norm_key)
+        while len(_geocode_cache) > GEOCODE_CACHE_MAX_ENTRIES:
+            _geocode_cache.popitem(last=False)
+
+
+def _lookup_freight_hub_fallback(norm_key: str, query: str) -> Optional[Dict[str, Any]]:
+    """Match a normalized query against the built-in major US freight hubs."""
+    hub = _US_FREIGHT_HUBS.get(norm_key)
+    if hub is None:
+        # Strip optional trailing country suffix (e.g., "chicago, il, usa").
+        for suffix in (", united states", ", usa", ", us"):
+            if norm_key.endswith(suffix):
+                hub = _US_FREIGHT_HUBS.get(norm_key[: -len(suffix)].strip())
+                if hub is not None:
+                    break
+    if hub is None:
+        # Allow unambiguous city-only queries (e.g., "chicago").
+        for hub_key, candidate in _US_FREIGHT_HUBS.items():
+            if hub_key.split(",", 1)[0] == norm_key:
+                hub = candidate
+                break
+    if hub is None:
+        return None
+    return {
+        "query": query,
+        "name": hub["name"],
+        "lat": hub["lat"],
+        "lon": hub["lon"],
+    }
+
+
+def _response_content_type(resp: Any) -> str:
+    headers = getattr(resp, "headers", None)
+    if isinstance(headers, Mapping):
+        for k, v in headers.items():
+            if str(k).lower() == "content-type":
+                return str(v)
+    return ""
+
+
+def _response_snippet(resp: Any, limit: int = 200) -> str:
+    text = getattr(resp, "text", "")
+    if not isinstance(text, str):
+        return ""
+    return " ".join(text[:limit].split())
+
+
 def _geocode_with_photon(query: str, http: requests.Session) -> Dict[str, Any]:
     resp = http.get(
         PHOTON_URL,
@@ -158,14 +249,40 @@ def _geocode_with_nominatim(query: str, http: requests.Session) -> Dict[str, Any
             NOMINATIM_URL,
             params={"q": query, "format": "json", "limit": 1},
             headers={"User-Agent": USER_AGENT},
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            timeout=GEOCODE_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
-        payload = resp.json()
     except requests.Timeout as exc:
         raise ExternalServiceError(f"Geocoding request timed out for '{query}'.", 504) from exc
-    except (requests.RequestException, ValueError) as exc:
-        raise ExternalServiceError(f"Geocoding service error for '{query}': {exc}") from exc
+    except requests.RequestException as exc:
+        raise ExternalServiceError(f"Nominatim geocoding error for '{query}': {exc}") from exc
+
+    status_code = getattr(resp, "status_code", "unknown")
+    content_type = _response_content_type(resp)
+    if content_type and "json" not in content_type.lower():
+        logger.warning(
+            "Nominatim returned non-JSON response for '%s' (HTTP %s, Content-Type: %s): %s",
+            query,
+            status_code,
+            content_type,
+            _response_snippet(resp),
+        )
+        raise ExternalServiceError(
+            f"Nominatim returned non-JSON response (HTTP {status_code}) for '{query}'."
+        )
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        logger.warning(
+            "Nominatim returned invalid JSON for '%s' (HTTP %s): %s",
+            query,
+            status_code,
+            _response_snippet(resp),
+        )
+        raise ExternalServiceError(
+            f"Nominatim returned invalid JSON (HTTP {status_code}) for '{query}'."
+        ) from exc
 
     if not isinstance(payload, list) or not payload:
         raise GeocodingError(f"Could not geocode location: '{query}'.")
@@ -186,22 +303,117 @@ def _geocode_with_nominatim(query: str, http: requests.Session) -> Dict[str, Any
     }
 
 
+def _geocode_with_open_meteo(query: str, http: requests.Session) -> Dict[str, Any]:
+    """Geocode using Open-Meteo Geocoding API."""
+    candidates = [query]
+    if "," in query:
+        city_only = query.split(",", 1)[0].strip()
+        if city_only and city_only not in candidates:
+            candidates.append(city_only)
+
+    payload: Any = None
+    for candidate in candidates:
+        try:
+            resp = http.get(
+                OPEN_METEO_GEOCODING_URL,
+                params={"name": candidate, "count": 1, "format": "json"},
+                timeout=GEOCODE_TIMEOUT_SECONDS,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except requests.Timeout as exc:
+            raise ExternalServiceError(f"Geocoding request timed out for '{query}'.", 504) from exc
+        except (requests.RequestException, ValueError) as exc:
+            raise ExternalServiceError(f"Open-Meteo geocoding error for '{query}': {exc}") from exc
+
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if results:
+            item = results[0]
+            try:
+                lat = float(item["latitude"])
+                lon = float(item["longitude"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise GeocodingError(
+                    f"Invalid coordinates returned for location: '{query}'."
+                ) from exc
+
+            name_parts: List[str] = []
+            for key in ("name", "admin1", "country"):
+                part = item.get(key)
+                if part and part not in name_parts:
+                    name_parts.append(str(part))
+            display_name = ", ".join(name_parts) if name_parts else query
+            return {
+                "query": query,
+                "name": display_name,
+                "lat": round(lat, 6),
+                "lon": round(lon, 6),
+            }
+
+    raise GeocodingError(f"Could not geocode location: '{query}'.")
+
+
 def geocode_place(query: str, session: Optional[requests.Session] = None) -> Dict[str, Any]:
-    """Geocode a place name or address using Photon, falling back to OSM Nominatim."""
+    """Geocode a place name using cache, Photon, Nominatim, Open-Meteo, and US hub fallback."""
     cleaned = (query or "").strip()
     if not cleaned:
         raise ValidationError("Location query cannot be empty.")
 
+    norm_key = _normalize_geocode_query(cleaned)
+    cached = _get_cached_geocode(norm_key, cleaned)
+    if cached is not None:
+        return cached
+
     http = session or _make_session()
+    last_error: Optional[ExternalServiceError] = None
+
+    # 1. Photon
     try:
-        return _geocode_with_photon(cleaned, http)
+        result = _geocode_with_photon(cleaned, http)
+        _set_cached_geocode(norm_key, result)
+        return result
     except (requests.RequestException, ValueError) as exc:
         logger.warning(
             "Photon geocoding failed for '%s' (%s); falling back to Nominatim.",
             cleaned,
             exc,
         )
-        return _geocode_with_nominatim(cleaned, http)
+
+    # 2. OSM Nominatim
+    try:
+        result = _geocode_with_nominatim(cleaned, http)
+        _set_cached_geocode(norm_key, result)
+        return result
+    except ExternalServiceError as exc:
+        last_error = exc
+        logger.warning(
+            "Nominatim geocoding failed for '%s' (%s); falling back to Open-Meteo Geocoding.",
+            cleaned,
+            exc,
+        )
+
+    # 3. Open-Meteo Geocoding API
+    try:
+        result = _geocode_with_open_meteo(cleaned, http)
+        _set_cached_geocode(norm_key, result)
+        return result
+    except ExternalServiceError as exc:
+        last_error = exc
+        logger.warning(
+            "Open-Meteo geocoding failed for '%s' (%s); checking built-in US hub fallback.",
+            cleaned,
+            exc,
+        )
+
+    # 4. Built-in major US freight hubs fallback (last resort when external geocoders fail)
+    hub_fallback = _lookup_freight_hub_fallback(norm_key, cleaned)
+    if hub_fallback is not None:
+        logger.warning("Using built-in US freight hub coordinates for '%s'.", cleaned)
+        return hub_fallback
+
+    if last_error is not None:
+        raise last_error
+    raise GeocodingError(f"Could not geocode location: '{cleaned}'.")
 
 
 def fetch_osrm_routes(
