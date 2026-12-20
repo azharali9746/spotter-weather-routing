@@ -4,7 +4,7 @@ A stateless, full-stack weather-aware truck routing app that compares up to 3 dr
 
 ## Live Demo
 
-- **Render Deployment**: `https://<your-service-name>.onrender.com` *(replace with your live Render URL)*
+- **Render Deployment**: `https://spotter-weather-routing-mhmj.onrender.com/'
 
 ## Stack & Pipeline
 
